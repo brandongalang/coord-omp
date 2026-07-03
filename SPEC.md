@@ -45,34 +45,28 @@ Everything ships as a single npm package with a default-export factory `(pi: Ext
 
 ---
 
-## Component 1: `coord_task` — the contract-carrying spawn tool
+## Component 1: Contracts — enforced in-band blocks on every spawn
 
 Drift is only detectable if "on track" is machine-readable. Three ways to get a contract, ranked:
 
 - *(rejected)* Prompt convention — teach the orchestrator to state scope in the assignment. Nothing parses it; it's better prompting, not a system.
-- *(rejected)* Fenced `contract:` YAML inside `assignment`, parsed by a `tool_call` hook — works, but relies on the model formatting YAML; malformed contracts silently degrade.
-- *(chosen)* **Schema-enforced wrapper tool.** `pi.registerTool("coord_task", ...)` with an explicit zod schema; `pi.setActiveTools()` hides the native `task` tool. The model literally cannot spawn without filling the contract fields; the schema description does the teaching.
+- *(rejected)* Schema-enforced wrapper tool (`coord_task` hiding native `task`) — strongest typing, but `ExtensionAPI` exposes tool *names* only (`getAllTools`); a registered tool has no way to invoke the native task tool's execute, so delegation would mean reimplementing the executor.
+- *(chosen)* **Enforced in-band block.** Every task item's `assignment` must contain a fenced ```` ```coord-contract ```` block; the `tool_call` hook on `task` parses each one and **blocks the spawn with the template in the reason** when missing or malformed. The "malformed silently degrades" failure mode of a parse-only convention is eliminated by blocking — the model gets immediate corrective feedback and re-issues.
 
-```ts
-coord_task({
-  agent: string,
-  context: string,              // shared background (native task passthrough)
-  tasks: [{
-    id?, role?,
-    assignment: string,          // the work (native passthrough)
-    scope_paths: string[],       // globs the work should stay within; [] = unscoped
-    strict?: boolean,            // scope breaches block instead of warn
-    deliverable: string,         // what "done" looks like
-    gates?: ("plan")[],          // parent approval required before first write
-    monitor?: "none"|"ttsr"|"advisor",  // escalated drift detection (see tripwires)
-    isolated?: boolean,          // native passthrough
-  }]
-})
+```
+```coord-contract
+deliverable: <one sentence: what "done" looks like>
+scope_paths: <comma-separated globs, or omit for unscoped>
+strict: <true|false — true blocks edits outside scope>
+gates: <omit, or 'plan' to require parent approval before first write>
+```
 ```
 
-Execution: validate → record contract on the bus keyed by spawn id → render the contract into the child's `assignment` text (the contract is the child's charter, not hidden metadata) → delegate to the native `task` tool. All native behavior (async jobs, isolation, semaphore, yield) is inherited.
+The block body is a tiny key/value format (not full YAML — no runtime dependency, no ambiguity). A one-time guidance message (`before_agent_start`, only when the `task` tool is active) teaches the orchestrator the format before its first spawn.
 
-**Top-level self-contract:** at `session_start` a root agent gets a self-contract seeded from its first prompt, refined by plan-mode approval (scope/deliverable extracted from the approved plan) and `todo_reminder` progression. Drift detection thus applies to top-level agents too — serving the human exactly as tripwires serve a parent.
+**The contract travels in-band**: it rides the assignment into the child's prompt, and the child's extension parses its own charter back out at `before_agent_start`. No side-channel matching of spawn ids to sessions.
+
+**Top-level self-contract** (plan-mode/todo derivation) is deferred work; v0 contracts apply to spawns.
 
 ---
 
@@ -152,43 +146,42 @@ Every hook appends an event to a per-lineage JSONL in the session artifacts dir 
 
 ## omp surface mapping (reference)
 
+Tools: `coord_ask(question, timeout_minutes?, gate?)` (child→parent blocking ask; the pending tool call is the parking mechanism), `coord_answer(ask_id, reply)` (unparks the asker; answering a gate ask approves the gate), `coord_peek()` (board view). Sender identity is never a parameter (unforgeable).
+
 | omp API | Used for |
 |---|---|
-| `registerTool` + `setActiveTools` | `coord_task` (replaces native `task` in the active set), `coord_ask`, `coord_peek` |
-| `pi.on("session_start" / "session_shutdown")` | lineage binding, self-contract seed, contract close |
-| `pi.on("tool_call")` | scope-breach tripwire (child), gate enforcement (block first write until gate-ask answered) |
-| `pi.on("tool_result")` | scorecard append on spawn completion |
-| `pi.on("turn_end")` | churn tripwires |
-| `pi.on("context")` | ephemeral warning/status injection (pure; zero tokens when quiet) |
-| `pi.on("before_agent_start")` | child charter render; parent lineage roster |
-| `pi.on("session.compacting")` | pin contract + open asks into compaction summary |
-| `pi.on("todo_reminder")` + plan-mode approval | self-contract refresh |
-| `pi.sendMessage({ deliverAs, triggerTurn })` | ask delivery to parent, steer delivery to child |
-| `appendEntry` + `registerMessageRenderer` | durable `coord-message` entries with proper attribution/display |
-| `registerCommand` | `/coord`, `/coord log` |
-| Module-level singleton | the parent↔child bus (same-process sessions share the module instance) |
-| TTSR rule registration / WATCHDOG.md emission | opt-in escalated monitoring (`monitor: ttsr \| advisor`) |
+| `pi.on("session_start" / "session_shutdown")` | registry-based identity + lineage binding, bus registration, contract close |
+| `pi.on("before_agent_start")` | child parses its charter from the prompt; parent gets one-time contract-format guidance |
+| `pi.on("tool_call")` | contract enforcement on `task` spawns (block on missing/invalid block); gate enforcement; scope-breach tripwire |
+| `pi.on("tool_result")` | churn tripwires (edit counts, failing-command streaks); scorecard append on `task` completion |
+| `pi.on("context")` | ephemeral warning injection (pure; zero tokens when quiet) |
+| `pi.sendMessage({ deliverAs, triggerTurn })` | ask delivery to parent (`followUp` + wake), steering (`steer`) |
+| `registerTool` | `coord_ask`, `coord_answer`, `coord_peek` |
+| `registerCommand` | `/coord` (board, `log`, `answer`, `steer`) |
+| `AgentRegistry.global()` (subpath import, defensive) | self id + parent link (omp's own agent ids reused; no second naming scheme) |
+| Module-level singleton (`Symbol.for` keyed) | the parent↔child bus; duplicate installs converge on one bus |
+| TTSR rule registration / WATCHDOG.md emission | deferred: opt-in escalated monitoring |
 
 ---
 
-## Verification items (check against omp source early)
+## Verification items
 
-1. **Extensions load in subagent sessions?** Child sessions are created by `runSubprocess` in-process; confirm the extension runner initializes for them and hooks fire. Fallback: parent-side-only mode — contracts + scorecards from the spawn tool's inputs/outputs; tripwires/asks unavailable.
-2. **Invoking the native `task` tool from a custom tool.** `coord_task` delegates to it; confirm a registered tool can call another tool's execute (via `getAllTools` or equivalent). Fallback: re-expose native `task` and drop to hook-parsed contracts (option b).
-3. **Async-job completions pass through `tool_result`?** The scorecard attachment point. Fallback: append the scorecard as a follow-up custom message instead of a result override.
-4. **Steer delivery preserves custom roles?** If steering forces user-role transport, apply the envelope mitigation (`[coord]` prefix + standing system note).
-5. **Child→parent identity detection.** How a child session knows its parent/spawn id from inside the extension (env, session metadata, or bus handshake keyed by the allocated agent id).
+1. **Extensions load in subagent sessions** — *source-confirmed*: `runSubprocess` forwards `preloadedExtensionPaths` into the child's `CreateAgentSessionOptions`, and each child session calls `loadExtensions()` itself, binding instances to its own `ExtensionAPI`. Needs one live-run confirmation.
+2. **Invoking native `task` from a custom tool** — *resolved by design change*: contracts are enforced on the native task tool via `tool_call` interception; no delegation needed.
+3. **Async-job completions pass through `tool_result`?** The scorecard attachment point. Fallback: deliver the scorecard as a follow-up custom message instead of a result override. *Needs live-run confirmation.*
+4. **Steer/custom message role preservation** — `sendMessage` takes `CustomMessage` (`role: "custom"`) with `deliverAs` options, so attribution is structural. Confirm custom-role messages reach the child model mid-run in practice.
+5. **Child→parent identity detection** — *resolved*: `AgentRegistry.global()` records every agent (`id`, `parentId`, `sessionFile`, live session). `resolveSelf` matches by sessionFile, then sessionId, then single-running heuristic, degrading to "Main"/solo.
 
 ---
 
 ## Build order (v0)
 
 1. Extension skeleton: factory, module bus, lineage detection, events JSONL.
-2. `coord_task`: schema, native-task delegation, charter render into child.
+2. Contract enforcement on `task` spawns + child-side charter binding + orchestrator guidance.
 3. Tripwires: scope breach + churn, warn-first, parent alerts.
 4. Scorecard on spawn completion.
-5. `coord_ask` + gates (verification item 1 permitting).
-6. `/coord`, `/coord log`, status line, guidance block, message renderer.
+5. `coord_ask` + `coord_answer` + gates.
+6. `/coord` (board, log, answer, steer).
 
 ---
 
