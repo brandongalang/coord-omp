@@ -31,6 +31,8 @@ export interface SessionHandle {
   endedAt?: number;
   /** Set once this session's scorecard has been delivered to its parent (either path). */
   scorecardDelivered?: boolean;
+  /** Active native goal snapshot for goal-aware supervision. */
+  goal?: { objective: string; status: string };
 }
 
 class CoordBus {

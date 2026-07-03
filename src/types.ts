@@ -30,7 +30,10 @@ export type CoordEventKind =
   | "ask_answered"
   | "ask_timeout"
   | "steer"
-  | "scorecard";
+  | "scorecard"
+  | "goal_blocked"
+  | "goal_gate_error"
+  | "goal_updated";
 
 export interface CoordEvent {
   ts: string;

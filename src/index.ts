@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
-import { relative } from "node:path";
+import { homedir } from "node:os";
+import { join, relative } from "node:path";
+import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -14,6 +16,14 @@ import {
   parseContract,
   pathInScope,
 } from "./contract.js";
+import {
+  GOAL_TEMPLATE,
+  judgeObjective,
+  loadGoalGateConfig,
+  precheckObjective,
+  saveGoalGateModel,
+  type GoalGateConfig,
+} from "./goal-gate.js";
 import { resolveSelf } from "./identity.js";
 
 /**
@@ -30,6 +40,7 @@ import { resolveSelf } from "./identity.js";
 const CHURN_EDIT_THRESHOLD = 4;
 const CHURN_FAIL_STREAK = 3;
 const DEFAULT_ASK_TIMEOUT_MIN = 10;
+const USER_AGENT_DIR = join(homedir(), ".omp", "agent");
 
 export default function coordOmp(pi: ExtensionAPI): void {
   pi.setLabel("coord-omp");
@@ -41,6 +52,9 @@ export default function coordOmp(pi: ExtensionAPI): void {
   /** Latest event context, for UI notifications outside event scope. */
   let lastCtx: ExtensionContext | undefined;
   let guidanceInjected = false;
+  let goalGateConfig: GoalGateConfig | undefined;
+  /** Objectives already vetted by the create hook — skipped by the post-activation judge. */
+  const gateJudgedObjectives = new Set<string>();
 
   // ---------------------------------------------------------------- lifecycle
 
@@ -87,7 +101,7 @@ export default function coordOmp(pi: ExtensionAPI): void {
       const parent = bus.get(handle.parentId);
       if (parent !== undefined && parent.endedAt === undefined) {
         handle.scorecardDelivered = true;
-        const card = ["--- coord-omp scorecard (computed, not self-reported) ---", scorecardForKid(handle)].join("\n");
+        const card = [...scorecardHeader(parent), scorecardForKid(handle)].join("\n");
         parent.deliver(card, "followUp", false);
         bus.logEvent("scorecard", handle.id, { text: card, via: "followUp" }, handle.parentId);
       }
@@ -124,6 +138,7 @@ export default function coordOmp(pi: ExtensionAPI): void {
             CONTRACT_TEMPLATE,
             "",
             "Spawns without a valid block are rejected. Subagents may park on coord_ask questions — answer them promptly with coord_answer(ask_id, reply). Scope/churn tripwires and a completion scorecard are automatic.",
+            "When a goal is active, keep every subagent contract within the goal's boundaries.",
           ].join("\n"),
           display: false,
           details: undefined,
@@ -159,7 +174,68 @@ export default function coordOmp(pi: ExtensionAPI): void {
       return;
     }
 
-    // 2) Child-side enforcement: gates, then scope.
+    // 2) Goal gate: judge native goal create only.
+    if (event.toolName === "goal") {
+      const input = event.input as Record<string, unknown>;
+      if (input.op !== "create") return;
+
+      const config = getGoalGateConfig(ctx.cwd);
+      if (config.mode === "off") return;
+
+      const problem = precheckObjective(input.objective);
+      if (problem !== undefined) {
+        bus.logEvent("goal_blocked", handle.id, { problem, phase: "precheck" });
+        return {
+          block: true,
+          reason: `${problem}\nRewrite the objective in this compact shape and call goal create again:\n${GOAL_TEMPLATE}`,
+        };
+      }
+
+      const objective = (input.objective as string).trim();
+      const model = resolveJudgeModel(ctx, config);
+      if (model === undefined) {
+        bus.logEvent("goal_gate_error", handle.id, { reason: "no judge model" });
+        return;
+      }
+
+      let verdict: Awaited<ReturnType<typeof judgeObjective>>;
+      try {
+        verdict = await judgeObjective(objective, model, {
+          apiKey: await ctx.modelRegistry.getApiKey(model),
+          extraRubric: config.instructions,
+        });
+      } catch {
+        // getApiKey (or anything host-side) throwing must fail open, not crash the hook.
+        verdict = undefined;
+      }
+      if (verdict === undefined) {
+        bus.logEvent("goal_gate_error", handle.id, { reason: "judge unavailable" });
+        return;
+      }
+      gateJudgedObjectives.add(objective);
+
+      if (verdict.verdict === "fail") {
+        if (config.mode === "block") {
+          bus.logEvent("goal_blocked", handle.id, { reasons: verdict.reasons, phase: "judge" });
+          return {
+            block: true,
+            reason:
+              `coord-omp goal gate: this objective does not meet the bar.\n` +
+              verdict.reasons.map((r) => `- ${r}`).join("\n") +
+              `\nRewrite the objective in this compact shape and call goal create again:\n${GOAL_TEMPLATE}`,
+          };
+        }
+        if (config.mode === "warn") {
+          handle.pendingWarnings.push(
+            `Goal gate: the objective you just activated was judged weak: ${verdict.reasons.join("; ")}. Consider tightening it.`,
+          );
+          bus.logEvent("goal_blocked", handle.id, { reasons: verdict.reasons, phase: "judge", enforced: false });
+        }
+      }
+      return;
+    }
+
+    // 3) Child-side enforcement: gates, then scope.
     const contract = handle.contract;
     if (contract === undefined) return;
     if (event.toolName !== "edit" && event.toolName !== "write") return;
@@ -242,17 +318,74 @@ export default function coordOmp(pi: ExtensionAPI): void {
     if (event.toolName === "task") {
       const kids = bus.children(handle.id);
       if (kids.length > 0) {
-        const scorecard = [
-          "",
-          "--- coord-omp scorecard (computed, not self-reported) ---",
-          ...kids.map((kid) => scorecardForKid(kid)),
-        ].join("\n");
+        const scorecard = ["", ...scorecardHeader(handle), ...kids.map((kid) => scorecardForKid(kid))].join("\n");
         for (const kid of kids) kid.scorecardDelivered = true;
         bus.logEvent("scorecard", handle.id, { text: scorecard, via: "tool_result" });
         return { content: [...event.content, { type: "text" as const, text: scorecard }] };
       }
     }
     return;
+  });
+
+  // ------------------------------------------------------- goal_updated
+
+  pi.on("goal_updated", async (event, ctx) => {
+    lastCtx = ctx;
+    if (!handle) return;
+    if (event.goal !== null) {
+      handle.goal = { objective: event.goal.objective, status: event.goal.status };
+      bus.logEvent(
+        "goal_updated",
+        handle.id,
+        { objective: event.goal.objective.slice(0, 120), status: event.goal.status },
+        handle.parentId,
+      );
+      // Post-activation judge: user-set goals (TUI `/goal <objective>`) reach the
+      // runtime without a tool call, so the create hook never sees them. Judge
+      // asynchronously and warn — an already-active goal cannot be blocked.
+      if (event.goal.status === "active" && !gateJudgedObjectives.has(event.goal.objective.trim())) {
+        const objective = event.goal.objective.trim();
+        gateJudgedObjectives.add(objective);
+        const config = getGoalGateConfig(ctx.cwd);
+        if (config.mode !== "off" && precheckObjective(objective) === undefined) {
+          const sessionHandle = handle;
+          const model = resolveJudgeModel(ctx, config);
+          if (model === undefined) {
+            bus.logEvent("goal_gate_error", sessionHandle.id, { reason: "no judge model" });
+          } else {
+            void (async () => {
+              try {
+                const verdict = await judgeObjective(objective, model, {
+                  apiKey: await ctx.modelRegistry.getApiKey(model),
+                  extraRubric: config.instructions,
+                });
+                if (verdict === undefined) {
+                  bus.logEvent("goal_gate_error", sessionHandle.id, { reason: "judge unavailable" });
+                  return;
+                }
+                if (verdict.verdict === "fail") {
+                  sessionHandle.pendingWarnings.push(
+                    `Goal gate: the active goal was judged weak: ${verdict.reasons.join("; ")}. ` +
+                      `Recommend the user tighten it toward this shape before relying on it:\n${GOAL_TEMPLATE}`,
+                  );
+                  sessionHandle.notify?.(`coord: active goal judged weak — ${verdict.reasons[0] ?? ""}`);
+                  bus.logEvent("goal_blocked", sessionHandle.id, {
+                    reasons: verdict.reasons,
+                    phase: "post-activation",
+                    enforced: false,
+                  });
+                }
+              } catch {
+                bus.logEvent("goal_gate_error", sessionHandle.id, { reason: "post-activation judge failed" });
+              }
+            })();
+          }
+        }
+      }
+    } else {
+      delete handle.goal;
+      bus.logEvent("goal_updated", handle.id, { cleared: true }, handle.parentId);
+    }
   });
 
   // ------------------------------------------------- context: warning delivery
@@ -335,7 +468,7 @@ export default function coordOmp(pi: ExtensionAPI): void {
   // --------------------------------------------------------------- /coord
 
   pi.registerCommand("coord", {
-    description: "coord-omp board. Usage: /coord [log | answer <ask-id> <reply> | steer <agent-id> <message>]",
+    description: "coord-omp board. Usage: /coord [log | answer <ask-id> <reply> | steer <agent-id> <message> | goalmodel]",
     handler: async (args, ctx) => {
       const trimmed = args.trim();
       if (trimmed.startsWith("answer ")) {
@@ -358,6 +491,20 @@ export default function coordOmp(pi: ExtensionAPI): void {
         );
         bus.logEvent("steer", target.id, { by: "human" });
         return ctx.ui.notify(`steered ${target.id}`, "info");
+      }
+      if (trimmed === "goalmodel") {
+        // 16.x facade when present; pre-16 hosts fall back to the raw registry.
+        const query = (ctx as Partial<ExtensionContext>).models;
+        const models = query !== undefined ? query.list() : ctx.modelRegistry.getAvailable();
+        const options = models.map((m: Model<Api>) => ({
+          label: `${m.provider}/${m.id}`,
+          description: m.name !== m.id ? m.name : undefined,
+        }));
+        const selected = await ctx.ui.select("Goal gate judge model", options);
+        if (selected === undefined) return ctx.ui.notify("nothing changed", "info");
+        saveGoalGateModel(selected, USER_AGENT_DIR);
+        goalGateConfig = undefined;
+        return ctx.ui.notify(`goal gate judge set: ${selected}`, "info");
       }
       if (trimmed === "log") {
         const file = bus.getEventFile();
@@ -385,6 +532,11 @@ export default function coordOmp(pi: ExtensionAPI): void {
     parent.notify?.(`coord: ${summary}`);
   }
 
+  function getGoalGateConfig(cwd: string): GoalGateConfig {
+    goalGateConfig ??= loadGoalGateConfig(cwd, USER_AGENT_DIR);
+    return goalGateConfig;
+  }
+
   function renderBoard(): string {
     const lines: string[] = ["coord-omp board"];
     for (const s of bus.sessions.values()) {
@@ -393,7 +545,8 @@ export default function coordOmp(pi: ExtensionAPI): void {
       lines.push(
         `- ${s.id}${s.parentId !== undefined ? ` (parent: ${s.parentId})` : ""} [${status}] — ${contract}` +
           (s.tripwireLog.length > 0 ? ` — tripwires: ${s.tripwireLog.map((t) => t.kind).join(", ")}` : "") +
-          (s.pendingGates.size > 0 ? ` — GATE PENDING` : ""),
+          (s.pendingGates.size > 0 ? ` — GATE PENDING` : "") +
+          (s.goal !== undefined ? ` — goal[${s.goal.status}]: ${s.goal.objective.slice(0, 60)}` : ""),
       );
     }
     const pending = bus.pendingAsks();
@@ -404,6 +557,14 @@ export default function coordOmp(pi: ExtensionAPI): void {
     return lines.join("\n");
   }
 
+}
+
+function scorecardHeader(recipient: SessionHandle | undefined): string[] {
+  const lines = ["--- coord-omp scorecard (computed, not self-reported) ---"];
+  if (recipient?.goal !== undefined) {
+    lines.push(`goal: ${recipient.goal.status} — ${recipient.goal.objective.slice(0, 100)}`);
+  }
+  return lines;
 }
 
 /** One kid's computed scorecard section; shared by the tool_result staple and the shutdown fallback. */
@@ -447,6 +608,45 @@ function spawnAssignments(input: Record<string, unknown>): string[] {
     }
   }
   return out;
+}
+
+/**
+ * Judge model chain: config selector → `goalGate` role alias → `smol` role → session model.
+ * The `ctx.models` facade only exists on omp ≥ 16; older hosts (15.x) fall back to a
+ * direct registry lookup of the config selector, then the session model. Never throws —
+ * a missing API must degrade to fail-open, not crash the extension.
+ */
+function resolveJudgeModel(ctx: ExtensionContext, config: GoalGateConfig) {
+  const specs = [config.model, "goalGate", "smol"].filter((s): s is string => s !== undefined && s.length > 0);
+
+  const query = (ctx as Partial<ExtensionContext>).models;
+  if (query !== undefined) {
+    for (const spec of specs) {
+      const resolved = query.resolve(spec);
+      if (resolved !== undefined) return resolved;
+    }
+    return query.current();
+  }
+
+  // Pre-16 host: no settings-backed alias machinery. Resolve `provider/id` or bare id
+  // from the registry; role aliases are meaningless here and skipped.
+  if (config.model !== undefined) {
+    try {
+      const available = ctx.modelRegistry.getAvailable() as Model<Api>[];
+      const slash = config.model.indexOf("/");
+      if (slash > 0) {
+        const provider = config.model.slice(0, slash);
+        const id = config.model.slice(slash + 1);
+        const exact = available.find((m) => m.provider === provider && m.id === id);
+        if (exact !== undefined) return exact;
+      }
+      const byId = available.find((m) => m.id === config.model);
+      if (byId !== undefined) return byId;
+    } catch {
+      // fall through to session model
+    }
+  }
+  return ctx.model;
 }
 
 /** Returns a problem description, or undefined when every assignment carries a valid contract. */

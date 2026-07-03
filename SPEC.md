@@ -185,6 +185,21 @@ Tools: `coord_ask(question, timeout_minutes?, gate?)` (child→parent blocking a
 
 ---
 
+## Component 6: Goal gate — LLM-classified quality bar on native goal mode
+
+omp natively implements Codex-`/goal`-equivalent goal mode (hidden `goal` tool with `create/get/complete/resume/drop`, auto-continuation, token budgets, `goal.enabled` on by default). coord-omp does not rebuild it; it gates activation quality, the same move as spawn-contract enforcement: a weak goal means the agent can claim "done" on something that isn't.
+
+- **Enforcement point:** `tool_call` hook on the native `goal` tool, `op === "create"` only. `get/complete/resume/drop` pass through untouched — the gate must never break completion or resume flows.
+- **Judgment is delegated to a classifier model** (the advisor pattern), not to syntactic checks. Deterministic pre-checks are minimal: non-empty, under 4,000 characters (Codex-parity hard limit). The judge scores the objective against a rubric distilled from Goalcraft's quality bar: named outcome, concrete verification surface (evidence, not intent), boundaries/constraints where relevant, done/blocked stop conditions, resistance to proxy-signal completion. Verdict is strict JSON `{verdict, reasons}`.
+- **Modes** (config `goalGate.mode`): `block` (default) rejects with the judge's reasons plus a corrective compact template (Outcome / Context / Boundaries / Constraints / Verify / Iterate-done-stop) so the model self-corrects in one step; `warn` allows and queues a supervision warning; `off` bypasses.
+- **Fail-open:** judge error, timeout, or no resolvable model allows the create and logs `goal_gate_error`. A flaky judge must never break goal mode.
+- **Judge model selection taps omp's own selector machinery:** `ctx.models.resolve()` chain — `coord-omp.yml` `goalGate.model` → a user-configured `goalGate` role alias → `smol` role → session model. `/coord goalmodel` opens the native-style picker (`ctx.ui.select` over `ctx.models.list()`) and persists to the user-level `coord-omp.yml`.
+- **Config:** optional `coord-omp.yml` at project root and `~/.omp/agent/` (project wins), parsed fail-safe like `WATCHDOG.yml`: `goalGate: { mode, model, instructions }`.
+- **Goal-aware supervision:** `goal_updated` snapshots the goal onto the session handle and the audit log; spawn guidance notes that child contracts should stay within the goal's boundaries; scorecards prepend a `goal:` line so completion audits are read against the goal; `/coord` shows the active goal and resolved judge model.
+- **Event kinds:** `goal_blocked`, `goal_gate_error`, `goal_updated`.
+
+---
+
 ## Deferred work
 
 - **Cross-process store** (SQLite WAL at `~/.pi/coord.db`) + CLI shim so a second omp instance or Claude Code can participate; the bus interface is designed so the store can slot in behind it.
