@@ -1,0 +1,41 @@
+{
+  "name": "coord-omp",
+  "version": "0.0.1",
+  "description": "Contracts & supervision for oh-my-pi subagents: task contracts, drift tripwires, completion scorecards, blocking asks, and a lineage audit log.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "SPEC.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "omp": {
+    "extensions": ["./dist/index.js"]
+  },
+  "pi": {
+    "extensions": ["./dist/index.js"]
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "keywords": [
+    "oh-my-pi",
+    "omp",
+    "pi-coding-agent",
+    "extension",
+    "subagents",
+    "orchestration",
+    "agents"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "*",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}
