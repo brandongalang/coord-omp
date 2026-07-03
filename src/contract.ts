@@ -22,11 +22,10 @@ const FENCE_RE = /```coord-contract\s*\n([\s\S]*?)```/;
 
 export const CONTRACT_TEMPLATE = [
   "```coord-contract",
-  'deliverable: <one sentence: what "done" looks like>',
-  "scope_paths: <comma-separated globs the work stays within, or omit for unscoped>",
-  "strict: <true|false — true blocks edits outside scope; default false>",
-  "gates: <omit, or 'plan' to require parent approval before first write>",
+  'deliverable: One sentence describing what "done" looks like.',
+  "scope_paths: src/example/**, docs/example.md",
   "```",
+  "Required: deliverable. Optional lines: `scope_paths: <comma-separated globs>` (leave the line out entirely for unscoped work), `strict: true` (blocks edits outside scope instead of warning), `gates: plan` (parent approval required before the first write).",
 ].join("\n");
 
 export function hasContractBlock(assignment: string): boolean {

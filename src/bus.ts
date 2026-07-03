@@ -29,6 +29,8 @@ export interface SessionHandle {
   tripwireLog: Array<{ kind: string; detail: string }>;
   askLog: Array<{ body: string; answered: boolean; latencyMs?: number }>;
   endedAt?: number;
+  /** Set once this session's scorecard has been delivered to its parent (either path). */
+  scorecardDelivered?: boolean;
 }
 
 class CoordBus {

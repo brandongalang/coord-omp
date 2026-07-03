@@ -53,18 +53,30 @@ export async function resolveSelf(ctx: ExtensionContext): Promise<SelfIdentity> 
 
   if (ownFile !== undefined) {
     const byFile = refs.find((r) => r.sessionFile === ownFile);
-    if (byFile) return { id: byFile.id, parentId: byFile.parentId, matchedBy: "sessionFile" };
+    if (byFile) return { id: byFile.id, parentId: normalizeParent(byFile, refs), matchedBy: "sessionFile" };
   }
 
   const bySessionId = refs.find((r) => r.session?.sessionManager?.getSessionId?.() === ownId);
-  if (bySessionId) return { id: bySessionId.id, parentId: bySessionId.parentId, matchedBy: "sessionId" };
+  if (bySessionId) return { id: bySessionId.id, parentId: normalizeParent(bySessionId, refs), matchedBy: "sessionId" };
 
-  // Last structural guess: exactly one running non-Main agent while we are
+  // Last structural guess: exactly one running non-main agent while we are
   // clearly inside a subagent (no UI) — that's us.
-  const running = refs.filter((r) => r.status === "running" && r.id !== "Main");
+  const running = refs.filter((r) => r.status === "running" && r.kind !== "main");
   if (!ctx.hasUI && running.length === 1) {
-    return { id: running[0].id, parentId: running[0].parentId, matchedBy: "single-running" };
+    return { id: running[0].id, parentId: normalizeParent(running[0], refs), matchedBy: "single-running" };
   }
 
   return { id: "Main", matchedBy: "fallback" };
+}
+
+/**
+ * Registry refs have been observed carrying a self-referential parentId for
+ * subagents (the executor's own-id prefix leaking into the parent link). A
+ * subagent whose parent link is missing or points at itself gets the `main`
+ * ref as its parent — self-parenting would misroute asks and scorecards.
+ */
+function normalizeParent(ref: RegistryRefLike, refs: RegistryRefLike[]): string | undefined {
+  if (ref.kind === "main") return undefined;
+  if (ref.parentId !== undefined && ref.parentId !== ref.id) return ref.parentId;
+  return refs.find((r) => r.kind === "main")?.id;
 }

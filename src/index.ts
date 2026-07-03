@@ -75,9 +75,23 @@ export default function coordOmp(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async () => {
-    if (!handle) return;
+    if (!handle || handle.endedAt !== undefined) return;
     bus.endSession(handle.id);
     bus.logEvent("session_ended", handle.id, undefined, handle.parentId);
+
+    // Scorecard fallback (spec verification item 3): async task completions
+    // bypass the parent's `task` tool_result, so the result-stapling hook never
+    // sees them. Deliver the computed scorecard as a follow-up custom message
+    // to the parent at child end instead; whichever path runs first wins.
+    if (handle.parentId !== undefined && handle.scorecardDelivered !== true) {
+      const parent = bus.get(handle.parentId);
+      if (parent !== undefined && parent.endedAt === undefined) {
+        handle.scorecardDelivered = true;
+        const card = ["--- coord-omp scorecard (computed, not self-reported) ---", scorecardForKid(handle)].join("\n");
+        parent.deliver(card, "followUp", false);
+        bus.logEvent("scorecard", handle.id, { text: card, via: "followUp" }, handle.parentId);
+      }
+    }
   });
 
   // ------------------------------------------------- contract bind + guidance
@@ -226,9 +240,15 @@ export default function coordOmp(pi: ExtensionAPI): void {
 
     // Scorecard: append the computed audit block to the spawn tool's result.
     if (event.toolName === "task") {
-      const scorecard = buildScorecard(handle.id);
-      if (scorecard !== undefined) {
-        bus.logEvent("scorecard", handle.id, { text: scorecard });
+      const kids = bus.children(handle.id);
+      if (kids.length > 0) {
+        const scorecard = [
+          "",
+          "--- coord-omp scorecard (computed, not self-reported) ---",
+          ...kids.map((kid) => scorecardForKid(kid)),
+        ].join("\n");
+        for (const kid of kids) kid.scorecardDelivered = true;
+        bus.logEvent("scorecard", handle.id, { text: scorecard, via: "tool_result" });
         return { content: [...event.content, { type: "text" as const, text: scorecard }] };
       }
     }
@@ -384,27 +404,25 @@ export default function coordOmp(pi: ExtensionAPI): void {
     return lines.join("\n");
   }
 
-  function buildScorecard(parentId: string): string | undefined {
-    const kids = bus.children(parentId);
-    if (kids.length === 0) return undefined;
-    const lines: string[] = ["", "--- coord-omp scorecard (computed, not self-reported) ---"];
-    for (const kid of kids) {
-      lines.push(`agent ${kid.id}:`);
-      lines.push(`  contract: ${kid.contract !== undefined ? describeContract(kid.contract) : "NOT BOUND (unmeasurable)"}`);
-      lines.push(`  tripwires: ${kid.tripwireLog.length === 0 ? "none" : kid.tripwireLog.map((t) => `${t.kind}: ${t.detail}`).join("; ")}`);
-      const asks = kid.askLog;
-      lines.push(
-        `  asks: ${asks.length === 0 ? "none" : asks.map((a) => `${a.answered ? `answered in ${Math.round((a.latencyMs ?? 0) / 1000)}s` : "UNANSWERED"} — ${a.body.slice(0, 60)}`).join("; ")}`,
-      );
-      if (kid.pendingGates.size > 0) lines.push(`  gate: NEVER APPROVED — treat any writes as unauthorized`);
-      const files = [...kid.tripwires.editCounts.keys()];
-      if (files.length > 0 && kid.contract !== undefined && kid.contract.scope_paths.length > 0) {
-        const outside = files.filter((f) => !pathInScope(f, kid.contract?.scope_paths ?? []));
-        lines.push(`  scope adherence: ${files.length - outside.length}/${files.length} touched files in scope`);
-      }
-    }
-    return lines.join("\n");
+}
+
+/** One kid's computed scorecard section; shared by the tool_result staple and the shutdown fallback. */
+function scorecardForKid(kid: SessionHandle): string {
+  const lines: string[] = [];
+  lines.push(`agent ${kid.id}:`);
+  lines.push(`  contract: ${kid.contract !== undefined ? describeContract(kid.contract) : "NOT BOUND (unmeasurable)"}`);
+  lines.push(`  tripwires: ${kid.tripwireLog.length === 0 ? "none" : kid.tripwireLog.map((t) => `${t.kind}: ${t.detail}`).join("; ")}`);
+  const asks = kid.askLog;
+  lines.push(
+    `  asks: ${asks.length === 0 ? "none" : asks.map((a) => `${a.answered ? `answered in ${Math.round((a.latencyMs ?? 0) / 1000)}s` : "UNANSWERED"} — ${a.body.slice(0, 60)}`).join("; ")}`,
+  );
+  if (kid.pendingGates.size > 0) lines.push(`  gate: NEVER APPROVED — treat any writes as unauthorized`);
+  const files = [...kid.tripwires.editCounts.keys()];
+  if (files.length > 0 && kid.contract !== undefined && kid.contract.scope_paths.length > 0) {
+    const outside = files.filter((f) => !pathInScope(f, kid.contract?.scope_paths ?? []));
+    lines.push(`  scope adherence: ${files.length - outside.length}/${files.length} touched files in scope`);
   }
+  return lines.join("\n");
 }
 
 // -------------------------------------------------------------- pure helpers
